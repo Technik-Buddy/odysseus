@@ -128,3 +128,19 @@ _scratch/
 
 # Real-application browser validation reports (scripts/run_real_playwright_validation.py)
 /artifacts/
+
+# Additional private local artifacts (German extension)
+.env.*
+!.env.example
+*.backup
+*.bak
+*.pem
+*.key
+*.p12
+*.pfx
+*.eml
+*.mbox
+*.pst
+*.ost
+/backups/
+/uploads/

@@ -1,0 +1,31 @@
+name: German routing bug / Deutsches Routing
+description: Report a reproducible German routing bug using synthetic data only.
+title: "[DE] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is public. Do not post real mail, personal data, credentials, production logs, screenshots, private URLs or configuration files. Report security vulnerabilities privately, not here.
+  - type: input
+    id: version
+    attributes:
+      label: Extension tag or commit
+      placeholder: technikbuddy-de-v1.2
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction using fabricated data only
+      description: Include OS family, model type, Agent mode, synthetic prompt, expected behavior, and minimal redacted error code. Do not attach logs or files.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy and scope
+      options:
+        - label: I reviewed this report and removed all personal data and secrets.
+          required: true
+        - label: This is not a security vulnerability report.
+          required: true

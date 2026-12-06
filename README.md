@@ -23,6 +23,8 @@
 
 ---
 
+> **German language support (community extension):** [Deutsch](README-DE.md) · [English](README-EN.md) · [Privacy](PRIVACY-DE.md). Use the extension-specific install guide to build the patched image; the original quick start below refers to upstream.
+
 ## Quick Start
 
 > `dev` is the default branch and gets the newest changes first. Use [`main`](https://github.com/odysseus-dev/odysseus/tree/main) if you want the more curated branch.
