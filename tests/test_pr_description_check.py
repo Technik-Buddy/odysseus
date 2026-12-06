@@ -132,7 +132,7 @@ checkPrDescription({ github, context, core })
     proc = subprocess.run(
         ["node", "-e", harness, str(_CHECKER), payload],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         cwd=str(_REPO),
         timeout=30,
     )
@@ -405,28 +405,106 @@ def test_draft_pr_never_receives_ready_for_review():
     assert not any(call["method"] == "setFailed" for call in calls)
 
 
-def test_workflow_serializes_readiness_before_mergeability():
-    workflow = _WORKFLOW.read_text()
+def _readonly_workflow():
+    # BaseLoader preserves the GitHub Actions key 'on' as a string.
+    import yaml
 
-    assert (
-        "types: [opened, edited, synchronize, reopened, ready_for_review, "
-        "converted_to_draft]"
-    ) in workflow
-    assert "group: pr-description-${{ github.event.pull_request.number }}" in workflow
-    assert "cancel-in-progress: true" in workflow
+    return yaml.load(_WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
-    mergeable = workflow.split("  check-mergeable:", 1)[1]
-    assert "needs: check-description" in mergeable
-    assert (
-        "if: ${{ !cancelled() && github.event.pull_request.user.type != 'Bot' }}"
-        in mergeable
+
+def test_readonly_pr_workflow_policy():
+    workflow = _readonly_workflow()
+    assert set(workflow["on"]) == {"pull_request"}
+    assert set(workflow["on"]["pull_request"]["types"]) == {
+        "opened", "edited", "synchronize", "reopened", "ready_for_review", "converted_to_draft"
+    }
+    assert workflow["concurrency"] == {
+        "group": "pr-description-${{ github.event.pull_request.number }}",
+        "cancel-in-progress": "true",
+    }
+    assert workflow["permissions"] == {}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"check-description", "check-title"}
+    assert jobs["check-description"]["permissions"] == {"pull-requests": "read"}
+    assert jobs["check-title"]["permissions"] == {}
+    import re
+
+    for job in jobs.values():
+        assert job["runs-on"] == "ubuntu-latest"
+        assert int(job["timeout-minutes"]) <= 5
+        assert len(job["steps"]) == 1
+        step = job["steps"][0]
+        assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", step["uses"])
+        assert set(step) == {"uses", "with"}
+        assert set(step["with"]) == {"script"}
+        assert "${{" not in step["with"]["script"]
+
+
+def _run_readonly_job(job, *, body="", title="fix(ci): validate metadata", files=(), api_failure=False):
+    script = _readonly_workflow()["jobs"][job]["steps"][0]["with"]["script"]
+    harness = r"""
+const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const calls = [];
+const listFiles = () => {};
+const github = {
+  rest: { pulls: { listFiles } },
+  paginate: async (method) => {
+    if (method !== listFiles) throw new Error('unexpected API method');
+    if (input.apiFailure) throw new Error('SYNTHETIC_PRIVATE_MARKER');
+    return input.files.map(filename => ({ filename }));
+  }
+};
+const context = {payload: {pull_request: {number: 42, body: input.body, title: input.title}},
+  repo: {owner: 'example-owner', repo: 'example-repo'}};
+const core = Object.fromEntries(['error', 'warning', 'info', 'setFailed'].map(
+  method => [method, message => calls.push({method, message})]));
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+new AsyncFunction('github', 'context', 'core', input.script)(github, context, core)
+  .then(() => process.stdout.write(JSON.stringify(calls)))
+  .catch(() => { process.exitCode = 1; });
+"""
+    proc = subprocess.run(
+        ["node", "-e", harness],
+        input=json.dumps({"script": script, "body": body, "title": title,
+                          "files": list(files), "apiFailure": api_failure}),
+        capture_output=True, text=True, encoding="utf-8", cwd=str(_REPO), timeout=30,
     )
+    assert proc.returncode == 0, "Workflow script failed in read-only harness"
+    return json.loads(proc.stdout)
 
 
-def test_privileged_pr_workflow_executes_only_base_code():
-    workflow = _WORKFLOW.read_text()
+def test_readonly_description_valid_and_missing_sections():
+    good = _run_readonly_job("check-description", body=_body(), files=["README.md"])
+    assert not any(c["method"] == "setFailed" for c in good)
+    bad = _run_readonly_job("check-description", body="<!-- SYNTHETIC_PRIVATE_MARKER -->")
+    assert any(c["method"] == "setFailed" for c in bad)
+    assert "SYNTHETIC_PRIVATE_MARKER" not in json.dumps(bad)
 
-    assert "pull_request_target:" in workflow
-    assert "ref: ${{ github.base_ref }}" in workflow
-    assert "persist-credentials: false" in workflow
-    assert "github.event.pull_request.head" not in workflow
+
+def test_readonly_description_requires_issue_and_test_evidence():
+    bad = _run_readonly_job("check-description", body=_body(linked_issue="", how_to="short"))
+    assert any(c["method"] == "setFailed" for c in bad)
+    assert any("Linked Issue" in c["message"] for c in bad)
+    assert any("How to Test" in c["message"] for c in bad)
+
+
+def test_readonly_runtime_and_ui_evidence_remains_advisory():
+    calls = _run_readonly_job("check-description", body=_body(app_not_run=True),
+                              files=["src/example.py", "static/example.js"])
+    assert not any(c["method"] == "setFailed" for c in calls)
+    assert any(c["method"] == "warning" and "Runtime evidence" in c["message"] for c in calls)
+    assert any(c["method"] == "warning" and "UI evidence" in c["message"] for c in calls)
+
+
+def test_readonly_metadata_failure_is_redacted():
+    calls = _run_readonly_job("check-description", body=_body(), api_failure=True)
+    assert any(c["method"] == "setFailed" for c in calls)
+    assert "SYNTHETIC_PRIVATE_MARKER" not in json.dumps(calls)
+
+
+@pytest.mark.parametrize("title, valid", [("fix(ci): validate metadata", True),
+    ("SYNTHETIC_PRIVATE_MARKER", False)])
+def test_readonly_title_validation_redacts_input(title, valid):
+    calls = _run_readonly_job("check-title", title=title)
+    assert any(c["method"] == "setFailed" for c in calls) is (not valid)
+    assert title not in json.dumps(calls)
