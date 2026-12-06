@@ -1,115 +1,99 @@
 name: ci / PR checks
 
 on:
-  # pull_request_target runs in the base-repo context (has secrets) so the check
-  # works on fork PRs. Safe here: the checkout pins to the base branch (no fork
-  # code runs) and the scripts only read context.payload and call the GitHub API.
-  pull_request_target:  # zizmor: ignore[dangerous-triggers]
+  pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft]
 
 concurrency:
   group: pr-description-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
-# Default-deny at the workflow level; each job opts into only the scopes it needs.
-# Note: modifying a PR's labels/comments needs pull-requests:write even though the
-# REST path is under /issues/{n}/...; issues:write alone returns 403 on PRs.
+# Fork policy: no privileged pull_request_target, checkout, or write access.
 permissions: {}
 
 jobs:
   check-description:
     name: Check PR description
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
-      contents: read
-      pull-requests: write
-      issues: write
-    # Skip bots: they open PRs programmatically and have their own process.
+      pull-requests: read
     if: github.event.pull_request.user.type != 'Bot'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # upstream pin
         with:
-          ref: ${{ github.base_ref }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
+          script: |
+            // Treat all PR text as data. Never print it, execute it, or send it elsewhere.
+            const pr = context.payload.pull_request;
+            const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            const sections = new Map();
+            let current = null, level = 0, fence = '';
+            for (const line of body.split(/\r?\n/)) {
+              const mark = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+              if (mark && (!fence || (mark[0] === fence[0] && mark.length >= fence.length))) {
+                fence = fence ? '' : mark;
+              } else if (!fence) {
+                const h = line.match(/^\uFEFF? {0,3}(#{1,6})\s+(.+?)\s*$/);
+                if (h && (!current || h[1].length <= level)) {
+                  current = h[2].toLowerCase(); level = h[1].length;
+                  if (!sections.has(current)) sections.set(current, []);
+                  continue;
+                }
+              }
+              if (current) sections.get(current).push(line);
+            }
+            const section = key => (sections.get(key) || []).join('\n').trim();
+            const problems = [];
+            if (section('summary').length < 20) problems.push('Summary is missing or too short.');
+            if (!/(?:#\d+\b|\/issues\/\d+\b)/.test(section('linked issue'))) problems.push('Linked Issue must contain an issue reference.');
+            if (!/^\s*- \[x\]/im.test(section('type of change'))) problems.push('Select a Type of Change.');
+            if (!/^\s*- \[x\]\s+I searched\b/im.test(body)) problems.push('Confirm the duplicate search in the checklist.');
+            if (section('how to test').length < 30) problems.push('How to Test is missing or too short.');
+            if (problems.length) {
+              for (const problem of problems) core.error(problem);
+              core.setFailed('PR description is incomplete.');
+            } else {
+              core.info('Required PR description fields are present.');
+            }
 
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          script: return require('./.github/scripts/check-pr-description.js')({github, context, core})
+            // Read only: classify changed paths without logging names or contents.
+            let files;
+            try {
+              files = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner, repo: context.repo.repo,
+                pull_number: pr.number, per_page: 100,
+              });
+            } catch {
+              core.setFailed('Could not inspect changed-file metadata.');
+              return;
+            }
+            const paths = files.map(file => file.filename.toLowerCase());
+            const ui = paths.some(p => /^(static|templates)\//.test(p) || /\.(html?|css|svg)$/.test(p));
+            const runtime = paths.some(p => !/^(tests|\.github)\//.test(p) && (
+              /^(app\.py$|routes\/|services\/|src\/|core\/|mcp_servers\/|scripts\/|docker\/)/.test(p) ||
+              /^(dockerfile|docker-compose.*\.ya?ml|requirements(?:-optional)?\.txt|pyproject\.toml|setup\.py)$/.test(p) ||
+              /\.(py|sh|ps1|bat)$/.test(p)));
+            const ran = /^\s*- \[x\]\s+I actually ran the app\b/im.test(body);
+            const notRan = /^\s*- \[x\]\s+I did not run the app\/runtime validation\b/im.test(body);
+            if ((ui || runtime) && (!ran || notRan)) core.warning('Runtime evidence requires maintainer review; report the actual test state.');
+            if (ui) {
+              const checked = /^\s*- \[x\]\s+[*_]{0,2}Screenshot or short clip/im.test(body);
+              const evidence = /!\[[^\]]*\]\([^)]+\)|<(?:img|video|source)\b[^>]*(?:src|href)=|https?:\/\/[^\s)]+/i.test(section('screenshots / clips'));
+              if (!checked || !evidence) core.warning('UI evidence requires maintainer review. Use sanitized synthetic examples only.');
+            }
+            core.info('Evidence check is advisory; author attestations are not execution proof.');
 
   check-title:
     name: Check PR title (Conventional Commits)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions: {}
-    # Skip bots: they open PRs programmatically and have their own process.
     if: github.event.pull_request.user.type != 'Bot'
     steps:
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # upstream pin
         with:
           script: |
-            const title = context.payload.pull_request.title || "";
-            // Conventional Commits: type(optional-scope)(optional !): summary
+            const title = context.payload.pull_request.title || '';
             const re = /^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([\w .\/-]+\))?!?: .+/;
-            if (!re.test(title)) {
-              core.setFailed(
-                `PR title is not in Conventional Commits format:\n  "${title}"\n\n` +
-                `Expected: type(scope): summary\n` +
-                `Example:  fix(search): handle empty query\n` +
-                `Types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert.`
-              );
-            } else {
-              core.info(`PR title OK: ${title}`);
-            }
-
-  check-mergeable:
-    name: Flag unmergeable PRs
-    needs: check-description
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-      issues: write
-    # Run after description validation failures, but never from an obsolete
-    # workflow run canceled by a newer PR event.
-    if: ${{ !cancelled() && github.event.pull_request.user.type != 'Bot' }}
-    steps:
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          script: |
-            const repo = { owner: context.repo.owner, repo: context.repo.repo };
-            const number = context.payload.pull_request.number;
-            const READY = "ready for review";
-            const CONFLICT = "merge conflict";
-
-            // Ensure the conflict label exists (red). Ignore if already present.
-            try {
-              await github.rest.issues.getLabel({ ...repo, name: CONFLICT });
-            } catch {
-              await github.rest.issues.createLabel({
-                ...repo, name: CONFLICT, color: "B60205",
-                description: "Conflicts with the base branch; needs a rebase before review.",
-              }).catch(() => {});
-            }
-
-            // mergeable is computed asynchronously and is often null right after
-            // an event, so poll a few times until GitHub has resolved it.
-            let pr = null;
-            for (let i = 0; i < 5; i++) {
-              const { data } = await github.rest.pulls.get({ ...repo, pull_number: number });
-              if (data.mergeable !== null) { pr = data; break; }
-              await new Promise(r => setTimeout(r, 3000));
-            }
-            if (!pr || pr.draft) return;
-            const labels = pr.labels.map(l => l.name);
-
-            if (pr.mergeable === false) {
-              if (labels.includes(READY)) {
-                await github.rest.issues.removeLabel({ ...repo, issue_number: number, name: READY }).catch(() => {});
-              }
-              if (!labels.includes(CONFLICT)) {
-                await github.rest.issues.addLabels({ ...repo, issue_number: number, labels: [CONFLICT] });
-              }
-            } else if (pr.mergeable === true) {
-              if (labels.includes(CONFLICT)) {
-                await github.rest.issues.removeLabel({ ...repo, issue_number: number, name: CONFLICT }).catch(() => {});
-              }
-            }
+            if (!re.test(title)) core.setFailed('Use a Conventional Commits title: type(scope): summary.');
+            else core.info('PR title format is valid.');
