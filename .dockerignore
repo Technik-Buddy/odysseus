@@ -56,3 +56,24 @@ timetree*.png
 # Include distribution notices despite the general documentation exclusion.
 !ACKNOWLEDGMENTS.md
 !services/hwfit/data/README.md
+
+# Additional private artifacts: Git exclusions alone do not protect COPY . .
+.env.*
+!.env.example
+*.backup
+*.bak
+*.patch
+*.pem
+*.key
+*.p12
+*.pfx
+*.eml
+*.mbox
+*.pst
+*.ost
+/backups/
+/uploads/
+/artifacts/
+.odysseus-dev/
+test-results/
+playwright-report/

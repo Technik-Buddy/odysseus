@@ -1,0 +1,40 @@
+name: German routing (offline regression)
+
+on:
+  push:
+    branches: ['technikbuddy/**']
+  pull_request:
+    branches: ['technikbuddy/german-support']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: german-routing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # same pin as upstream CI
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Redacted privacy guard
+        run: python3 scripts/check_german_fork_privacy.py
+      - name: Build from committed source only
+        run: |
+          set -eu
+          context=$(mktemp -d)
+          trap 'rm -rf "$context"' EXIT
+          git archive HEAD | tar -xf - -C "$context"
+          docker build --tag odysseus-german-ci:local "$context"
+      - name: Run isolated regression tests
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint python -w /app \
+            --mount "type=bind,source=$PWD/tests/test_german_read_routing.py,target=/tmp/test_german_read_routing.py,readonly" \
+            odysseus-german-ci:local -c "import runpy; runpy.run_path('/tmp/test_german_read_routing.py', run_name='__main__')"
