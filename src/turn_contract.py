@@ -1019,6 +1019,10 @@ def selected_tools_for_request(message: str) -> frozenset[str] | None:
     Full matching intentionally excludes compound instructions, sends, and
     mailbox-content requests. Account discovery needs only local metadata.
     """
+    if _german_pure_email_prohibition(message):
+        return frozenset()
+    if operation := _german_read_operation(message):
+        return frozenset({operation.tool})
     message = _routing_email_scope(editor_request_instructions(message))
     raw_text = str(message or "").strip()
     if inline_text_transformation(raw_text):
@@ -2217,6 +2221,77 @@ class RequiredReadOperation:
         return {"tool": self.tool, "args": dict(self.args), "max_items": self.max_items}
 
 
+# German read-only grammar. Match the entire trusted request, not just a
+# translated keyword or a substring of quoted content. Each match uses the
+# same sealed read contract as the English grammar; no family-wide grant.
+_DE_READ_LEAD = r"(?:bitte\s+)?(?:zeig(?:e)?|liste)\s+(?:mir\s+)?"
+_DE_EMAIL = r"(?:e[- ]?mails?|mails?)"
+_DE_COUNT = {"ein": 1, "eine": 1, "eins": 1, "zwei": 2, "drei": 3,
+             "vier": 4, "fünf": 5, "fuenf": 5, "sechs": 6, "sieben": 7,
+             "acht": 8, "neun": 9, "zehn": 10}
+_DE_COUNT_RE = r"(?:[1-9][0-9]?|100|" + "|".join(_DE_COUNT) + r")"
+_DE_READ_END = r"(?:\s+bitte)?[.!?]?"
+_DE_INVENTORIES = (
+    (r"(?:meine\s+)?(?:e[- ]?mail[- ]?konten|mailkonten)", "list_email_accounts", None),
+    (r"(?:meine\s+)?notizen", "manage_notes", "list"),
+    (r"(?:meinen\s+)?kalender|(?:meine\s+)?termine", "manage_calendar", "list_events"),
+    (r"(?:meine\s+)?(?:aufgaben|to[- ]?dos)", "manage_tasks", "list"),
+    (r"(?:meine\s+)?dokumente", "manage_documents", "list"),
+    (r"(?:meine\s+)?gespeicherten\s+erinnerungen", "manage_memory", "list"),
+    (r"(?:meine\s+)?kontakte", "manage_contact", "list"),
+    (r"(?:meine\s+)?skills", "manage_skills", "list"),
+)
+
+
+def _german_read_operation(message: str) -> RequiredReadOperation | None:
+    text = str(message or "").strip()
+    # No compound instructions or additional clauses are consumed here.
+    if len(text) > 250 or "\n" in text or "\r" in text:
+        return None
+    if match := re.fullmatch(
+        _DE_READ_LEAD + r"(?:(?:meine|die)\s+)?(?P<count>" + _DE_COUNT_RE
+        + r")\s+(?:neuesten|letzten|jüngsten|juengsten)\s+" + _DE_EMAIL + _DE_READ_END,
+        text, re.I,
+    ):
+        raw = match["count"].casefold()
+        count = int(raw) if raw.isdecimal() else _DE_COUNT[raw]
+        return RequiredReadOperation("list_emails", {"folder": "INBOX", "max_results": count}, count)
+    if re.fullmatch(
+        _DE_READ_LEAD + r"(?:(?:meinen|den|mein|das)\s+)?(?:posteingang|postfach)" + _DE_READ_END,
+        text, re.I,
+    ) or re.fullmatch(
+        _DE_READ_LEAD + r"(?:(?:meine|die)\s+)?(?:(?:neuesten|letzten)\s+)?" + _DE_EMAIL + _DE_READ_END,
+        text, re.I,
+    ):
+        return RequiredReadOperation("list_emails", {"folder": "INBOX", "max_results": 10}, 10)
+    if re.fullmatch(
+        _DE_READ_LEAD + r"(?:(?:meine|die)\s+)?ungelesenen?\s+" + _DE_EMAIL + _DE_READ_END,
+        text, re.I,
+    ):
+        return RequiredReadOperation("list_emails", {"folder": "INBOX", "unread_only": True})
+    # A narrowly shaped sender/topic lookup; do not infer a mail UID or
+    # accept arbitrary additional instructions as part of the sender name.
+    if match := re.fullmatch(
+        r"(?:bitte\s+)?(?:(?:zeig(?:e)?\s+(?:mir\s+)?)(?:die|meine)\s+)?"
+        r"(?:letzte|neueste)\s+" + _DE_EMAIL + r"\s+von\s+"
+        r"(?P<query>[A-Za-z0-9][A-Za-z0-9_.@-]{0,79})" + _DE_READ_END,
+        text, re.I,
+    ):
+        return RequiredReadOperation("search_emails", {"folder": "INBOX", "query": match["query"].rstrip("."), "max_results": 10})
+    for target, tool, action in _DE_INVENTORIES:
+        if re.fullmatch(_DE_READ_LEAD + r"(?:" + target + r")" + _DE_READ_END, text, re.I):
+            return RequiredReadOperation(tool, {"action": action} if action else {})
+    return None
+
+
+def _german_pure_email_prohibition(message: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:bitte\s+)?(?:sende|versende|schicke|lösche|loesche|archiviere)\s+"
+        r"(?:keine\s+" + _DE_EMAIL + r"|nichts)" + _DE_READ_END,
+        str(message or "").strip(), re.I,
+    ))
+
+
 _READ_LIST_TARGETS = {
     "notes": ("manage_notes", "list"),
     "saved notes": ("manage_notes", "list"),
@@ -3015,6 +3090,10 @@ def required_read_operation_for_request(message: str, history: Iterable = ()) ->
     Do not invent identifiers, resolve relative dates, extract a read from a
     compound request, or turn a summary/search into an obligatory operation.
     """
+    if _german_pure_email_prohibition(message):
+        return None
+    if operation := _german_read_operation(message):
+        return operation
     normalized_text = _normalize_request_lead(message)
     text, maximum = _read_request_and_limit(message)
     rows = list(history)
@@ -4770,6 +4849,10 @@ def corrected_browser_target(message: str, history: Iterable = ()) -> dict | Non
 
 def requested_capabilities(message: str, history: Iterable = (), *, active_document=False, workspace=False, image_attachment=False) -> frozenset[str]:
     """Classify once; inherit a prior capability only for a referential follow-up."""
+    if _german_pure_email_prohibition(message):
+        return frozenset()
+    if operation := _german_read_operation(message):
+        return _families_for_tool(operation.tool)
     message = _routing_email_scope(editor_request_instructions(message))
     raw_text = str(message or "").strip()
     text = _normalize_request_lead(message)
@@ -6373,6 +6456,43 @@ def resolve_full_inventory_contract(*, schemas: Iterable[dict], policy: ToolPoli
                         selection_mode="full_compact_experiment")
 
 
+def _german_search_schema(schema: dict, operation: RequiredReadOperation | None,
+                          message: str | None) -> dict:
+    """Guide the model to the already-authorized inbox search, not more data."""
+    if operation is None or canonical_tool(operation.tool) != "search_emails":
+        return schema
+    german = _german_read_operation(message)
+    if german is None or canonical_tool(german.tool) != "search_emails" or german.args != operation.args:
+        return schema
+    if canonical_tool(schema["function"]["name"]) != "search_emails":
+        return schema
+    # Copy the inventory: the next request must not inherit these restrictions.
+    result = json.loads(json.dumps(schema))
+    fn = result["function"]
+    params = fn.get("parameters")
+    if not isinstance(params, dict) or not isinstance(params.get("properties"), dict):
+        return schema
+    props = params["properties"]
+    args = dict(operation.args)
+    if not {"query", "max_results"} <= set(props):
+        return schema
+    # The built-in MCP dispatcher accepts the compact singular folder alias
+    # even when its published schema exposes a plural folders selector.
+    if "folder" not in props and "folders" not in props:
+        return schema
+    props.setdefault("folder", {"type": "string", "description": "IMAP folder"})
+    exact = args
+    params["properties"] = {key: {**props[key], "enum": [value], "default": value}
+                            for key, value in exact.items()}
+    params["required"] = list(exact)
+    params["additionalProperties"] = False
+    fn["description"] = (fn.get("description", "") +
+        "\nFor this request, pass exactly these arguments: " +
+        json.dumps(exact, ensure_ascii=False) +
+        ". Do not omit the folder selector or change the search query or result limit.")
+    return result
+
+
 def resolve_turn_contract(*, capabilities: Iterable[str], schemas: Iterable[dict], policy: ToolPolicy,
                           required_tools: Iterable[str] = (),
                           required_capabilities: Iterable[str] | None = None,
@@ -6474,7 +6594,8 @@ def resolve_turn_contract(*, capabilities: Iterable[str], schemas: Iterable[dict
                             if canonical_tool(n) == canonical_tool(operation.tool)))
     required = frozenset(n for n in offered if canonical_tool(n) in required_names)
     return TurnContract(families, required, offered, executable, unavailable,
-                        tuple(json.dumps(inventory[n], sort_keys=True) for n in sorted(offered)),
+                        tuple(json.dumps(_german_search_schema(inventory[n], operation, message),
+                                         sort_keys=True) for n in sorted(offered)),
                         operation, required_families)
 
 

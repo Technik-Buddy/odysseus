@@ -494,6 +494,47 @@ def _trusted_local_mcp_request_tools(request_text: str, intent: SemanticIntent) 
         admitted.add(name)
     return admitted
 
+def _required_read_inputs(operation, request_text):
+    """Enumerate only semantically identical German inbox read inputs."""
+    name = canonical_tool(operation.tool)
+    args = dict(operation.args)
+    original = ExactOperation.normalize(name, _json(args)).input
+    if name != "list_emails":
+        return frozenset({original})
+    from src.turn_contract import _german_read_operation
+    if _german_read_operation(request_text) != operation:
+        return frozenset({original})
+    inputs = {original}
+    if args.get("folder") != "INBOX":
+        return frozenset(inputs)
+    if set(args) == {"folder", "max_results"}:
+        count = args["max_results"]
+        if type(count) is not int or not 1 <= count <= 100:
+            return frozenset(inputs)
+        for mask in range(8):
+            variant = {"max_results": count}
+            if mask & 1:
+                variant["folder"] = "INBOX"
+            if mask & 2:
+                variant["unread_only"] = False
+            if mask & 4:
+                variant["unresponded_only"] = False
+            inputs.add(ExactOperation.normalize(name, _json(variant)).input)
+    elif args == {"folder": "INBOX", "unread_only": True}:
+        # The existing contract uses the server default of 20 results.
+        # The True filter is mandatory, and no new account/date is allowed.
+        for mask in range(8):
+            variant = {"unread_only": True}
+            if mask & 1:
+                variant["folder"] = "INBOX"
+            if mask & 2:
+                variant["max_results"] = 20
+            if mask & 4:
+                variant["unresponded_only"] = False
+            inputs.add(ExactOperation.normalize(name, _json(variant)).input)
+    return frozenset(inputs)
+
+
 def create_request_authority(request_text, *, owner=None, session_id=None, workspace=None,
                              history=(), policy=None, active_document=False,
                              image_attachment=False, capabilities=None, client_runtime_context=None):
@@ -529,7 +570,7 @@ def create_request_authority(request_text, *, owner=None, session_id=None, works
                 actions |= frozenset(action for action in ("click", "fill", "type", "press", "evaluate", "select")
                                      if re.search(r"\b" + action + r"\b", request_text, re.I))
         if operation is not None and name == canonical_tool(operation.tool):
-            inputs = frozenset({ExactOperation.normalize(name, _json(dict(operation.args))).input})
+            inputs = _required_read_inputs(operation, request_text)
         grants.append(OperationGrant(name, actions, inputs))
     authority = RequestAuthority(uuid4().hex, _owner(owner), str(session_id or ""),
                                  str(workspace or ""), tuple(grants),
